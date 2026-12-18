@@ -261,20 +261,24 @@ export async function syncVault(options: SyncOptions): Promise<SyncSummary> {
         return;
       }
 
-      vault.putObject(bytes, verify.actual, { media_type: mediaType, filename });
       const row = toMaster(rec, meta, verify.actual, metadataSha, origin);
-      const appended = vault.appendMaster(row);
-      vault.setCurrent(id, appended.seq, true);
+      // Per-record DB updates commit atomically or not at all (AUD-115).
+      const appended = vault.transaction(() => {
+        vault.putObject(bytes, verify.actual, { media_type: mediaType, filename });
+        const result = vault.appendMaster(row);
+        vault.setCurrent(id, result.seq, true);
+        vault.appendReceipt({
+          action: result.reason === "changed" ? "update" : result.reason === "new" ? "import" : "skip",
+          record_id: id,
+          content_sha256: verify.actual,
+          chain_tip: row.paper_chain_tip || row.chain_tip,
+          detail: result.reason,
+        });
+        return result;
+      });
       if (appended.reason === "new") summary.imported += 1;
       else if (appended.reason === "changed") summary.updated += 1;
       else summary.skipped += 1;
-      vault.appendReceipt({
-        action: appended.reason === "changed" ? "update" : appended.reason === "new" ? "import" : "skip",
-        record_id: id,
-        content_sha256: verify.actual,
-        chain_tip: row.paper_chain_tip || row.chain_tip,
-        detail: appended.reason,
-      });
       options.onProgress?.({
         phase: "record",
         current: i + 1,
