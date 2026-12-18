@@ -15,7 +15,7 @@ export class OriginError extends Error {
 export async function fetchText(
   url: string,
   userAgent: string,
-): Promise<{ status: number; text: string; contentType: string }> {
+): Promise<{ status: number; text: string; contentType: string; reportedSha: string | null }> {
   const res = await fetch(url, {
     method: "GET",
     headers: {
@@ -25,11 +25,15 @@ export async function fetchText(
     redirect: "follow",
     signal: AbortSignal.timeout(90_000),
   });
+  if (res.url) {
+    assertSameOriginRedirect(url, res.url);
+  }
   const text = await res.text();
   return {
     status: res.status,
     text,
     contentType: res.headers.get("content-type") || "",
+    reportedSha: (res.headers.get("x-aziel-sha256") || "").trim().toLowerCase() || null,
   };
 }
 
@@ -46,6 +50,9 @@ export async function fetchBytes(
     redirect: "follow",
     signal: AbortSignal.timeout(90_000),
   });
+  if (res.url) {
+    assertSameOriginRedirect(url, res.url);
+  }
   const bytes = Buffer.from(await res.arrayBuffer());
   const disposition = res.headers.get("content-disposition") || "";
   const nameMatch = /filename="?([^"]+)"?/i.exec(disposition);
@@ -58,11 +65,53 @@ export async function fetchBytes(
   };
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+}
+
+function parseValidatedOrigin(origin: string): URL {
+  let originUrl: URL;
+  try {
+    originUrl = new URL(origin);
+  } catch {
+    throw new OriginError(`invalid origin URL: ${origin}`);
+  }
+  if (originUrl.protocol === "https:") return originUrl;
+  if (originUrl.protocol === "http:" && isLoopbackHost(originUrl.hostname)) return originUrl;
+  throw new OriginError(`origin must use https (or loopback http for local testing): ${origin}`);
+}
+
+function assertSameOriginRedirect(requestedUrl: string, finalUrl: string): void {
+  const req = new URL(requestedUrl);
+  const fin = new URL(finalUrl);
+  if (fin.origin !== req.origin || fin.protocol !== req.protocol) {
+    throw new OriginError(`cross-origin or scheme-downgrade redirect blocked: ${finalUrl}`);
+  }
+}
+
+export function sanitizeSnapshotStamp(raw: string | undefined): string {
+  const base = typeof raw === "string" && raw.trim() ? raw.trim() : new Date().toISOString();
+  const clean = base.replace(/[^A-Za-z0-9_-]/g, "-").replace(/^-+|-+$/g, "");
+  return clean || "snapshot";
+}
+
 export function joinOrigin(origin: string, path: string): string {
-  if (/^https?:\/\//i.test(path)) return path;
-  const base = origin.replace(/\/+$/, "");
-  const rel = path.startsWith("/") ? path : `/${path}`;
-  return `${base}${rel}`;
+  const originUrl = parseValidatedOrigin(origin);
+  const trimmed = String(path || "").trim();
+  if (trimmed.startsWith("//")) {
+    throw new OriginError(`protocol-relative URL refused: ${path}`);
+  }
+  let resolved: URL;
+  try {
+    resolved = new URL(trimmed, originUrl);
+  } catch {
+    throw new OriginError(`invalid origin path: ${path}`);
+  }
+  if (resolved.origin !== originUrl.origin || resolved.protocol !== originUrl.protocol) {
+    throw new OriginError(`cross-origin or scheme-mismatch URL refused: ${path}`);
+  }
+  return resolved.toString();
 }
 
 export async function fetchPackedIndex(
@@ -71,7 +120,7 @@ export async function fetchPackedIndex(
   home?: string,
 ): Promise<{ index: PackedIndex; index_sha256: string; records: PackedIndexRecord[] }> {
   const url = joinOrigin(origin, "/v1/library-index");
-  const { status, text } = await fetchText(url, userAgent);
+  const { status, text, reportedSha } = await fetchText(url, userAgent);
   if (status >= 400) {
     throw new OriginError(`library-index HTTP ${status}`, status);
   }
@@ -82,9 +131,13 @@ export async function fetchPackedIndex(
     throw new OriginError("library-index is not JSON", status);
   }
   const records = Array.isArray(index.records) ? index.records : [];
-  const index_sha256 = index.index_sha256 || sha256Hex(Buffer.from(text, "utf8"));
+  const computedSha = sha256Hex(Buffer.from(text, "utf8"));
+  if (reportedSha && reportedSha !== computedSha) {
+    throw new OriginError(`library-index x-aziel-sha256 mismatch: reported ${reportedSha}, actual ${computedSha}`, status);
+  }
+  const index_sha256 = computedSha;
   if (home) {
-    const stamp = (index.ts || new Date().toISOString()).replace(/[:.]/g, "-");
+    const stamp = sanitizeSnapshotStamp(index.ts);
     const dest = snapshotPath(home, stamp);
     mkdirSync(dirname(dest), { recursive: true });
     writeFileSync(dest, text, "utf8");
