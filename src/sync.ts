@@ -178,7 +178,27 @@ export async function syncVault(options: SyncOptions): Promise<SyncSummary> {
         return;
       }
 
-      const wantSha = normalizeSha(meta?.content_sha256 || rec.content_sha256);
+      const recSha = normalizeSha(rec.content_sha256);
+      const metaSha = normalizeSha(meta?.content_sha256);
+      if (recSha && metaSha && recSha !== metaSha) {
+        summary.failed += 1;
+        vault.appendReceipt({
+          action: "verify_fail",
+          record_id: id,
+          content_sha256: metaSha,
+          detail: `index/metadata content_sha256 mismatch: index=${recSha} meta=${metaSha}`,
+        });
+        options.onProgress?.({
+          phase: "record",
+          current: i + 1,
+          total: work.length,
+          record_id: id,
+          action: "verify_fail",
+          message: `${i + 1}/${work.length} ${id} index/metadata sha mismatch`,
+        });
+        return;
+      }
+      const wantSha = metaSha || recSha;
       let metadataSha: string | null = null;
       if (meta) metadataSha = vault.putMetadata(meta);
 

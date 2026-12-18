@@ -17,7 +17,8 @@ export function metaPath(home: string, sha256: string): string {
 }
 
 export function snapshotPath(home: string, stamp: string): string {
-  return join(home, "snapshots", `library-index-${stamp}.json`);
+  const safe = String(stamp || "").replace(/[^A-Za-z0-9_-]/g, "-").replace(/^-+|-+$/g, "") || "snapshot";
+  return join(home, "snapshots", `library-index-${safe}.json`);
 }
 
 export function dbPath(home: string): string {
