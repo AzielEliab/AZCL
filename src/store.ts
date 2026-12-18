@@ -1,5 +1,16 @@
-import { mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
-import { dirname } from "node:path";
+import {
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  existsSync,
+  openSync,
+  fsyncSync,
+  closeSync,
+  renameSync,
+  unlinkSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { dbPath, objectPath, metaPath } from "./paths.js";
 import { sha256Hex, sha256Json } from "./hash.js";
@@ -55,6 +66,49 @@ CREATE INDEX IF NOT EXISTS idx_master_sha ON master_index(content_sha256);
 CREATE INDEX IF NOT EXISTS idx_master_tip ON master_index(paper_chain_tip);
 `;
 
+/**
+ * Write data to path atomically: unique temp file in the same directory,
+ * fsync, then rename over the target. Cleans up the temp file on error, so an
+ * interrupted write never leaves a truncated file at the final path.
+ */
+export function atomicWriteFile(path: string, data: Uint8Array | string): void {
+  const dir = dirname(path);
+  const tmp = join(dir, "." + basename(path) + "." + process.pid + "." + randomBytes(8).toString("hex") + ".tmp");
+  let fd: number | undefined;
+  try {
+    fd = openSync(tmp, "wx", 0o644);
+    writeFileSync(fd, data);
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    renameSync(tmp, path);
+    try {
+      const dfd = openSync(dir, "r");
+      try {
+        fsyncSync(dfd);
+      } finally {
+        closeSync(dfd);
+      }
+    } catch {
+      /* directory fsync is best-effort on platforms that disallow it */
+    }
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      if (existsSync(tmp)) unlinkSync(tmp);
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+}
+
 export class Vault {
   readonly home: string;
   readonly db: DatabaseSync;
@@ -64,6 +118,8 @@ export class Vault {
     mkdirSync(home, { recursive: true });
     mkdirSync(objectPath(home, "aa").slice(0, -2), { recursive: true });
     this.db = new DatabaseSync(dbPath(home));
+    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA synchronous = FULL;");
     this.db.exec(SCHEMA);
   }
 
@@ -71,10 +127,45 @@ export class Vault {
     this.db.close();
   }
 
+  /** True only when the DB row exists AND the on-disk bytes still hash to the content address. */
   hasObject(sha256: string): boolean {
     if (!sha256) return false;
     const row = this.db.prepare("SELECT content_sha256 FROM objects WHERE content_sha256 = ?").get(sha256);
-    return Boolean(row) && existsSync(objectPath(this.home, sha256));
+    if (!row) return false;
+    const path = objectPath(this.home, sha256);
+    if (!existsSync(path)) return false;
+    try {
+      return sha256Hex(readFileSync(path)) === sha256.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+
+  private txDepth = 0;
+
+  /**
+   * Run fn inside one SQLite transaction (BEGIN IMMEDIATE / COMMIT).
+   * Any throw rolls the whole unit back, so a mid-record failure never
+   * leaves partial DB updates committed. Nested calls join the outer transaction.
+   */
+  transaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) return fn();
+    this.db.exec("BEGIN IMMEDIATE");
+    this.txDepth += 1;
+    try {
+      const out = fn();
+      this.db.exec("COMMIT");
+      return out;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        /* ignore */
+      }
+      throw err;
+    } finally {
+      this.txDepth -= 1;
+    }
   }
 
   putObject(
@@ -84,8 +175,21 @@ export class Vault {
   ): { stored: boolean; path: string } {
     const path = objectPath(this.home, sha256);
     mkdirSync(dirname(path), { recursive: true });
-    if (!existsSync(path)) {
-      writeFileSync(path, bytes);
+    const want = sha256.toLowerCase();
+    let healthy = false;
+    if (existsSync(path)) {
+      try {
+        healthy = sha256Hex(readFileSync(path)) === want;
+      } catch {
+        healthy = false;
+      }
+    }
+    if (!healthy) {
+      // Never persist bytes that do not match their content address.
+      if (sha256Hex(bytes) !== want) {
+        throw new Error("putObject: bytes do not match content sha256 " + want);
+      }
+      atomicWriteFile(path, bytes);
     }
     const storedUtc = nowUtc();
     this.db
@@ -107,8 +211,16 @@ export class Vault {
     const hex = sha256Json(metadata);
     const path = metaPath(this.home, hex);
     mkdirSync(dirname(path), { recursive: true });
-    if (!existsSync(path)) {
-      writeFileSync(path, JSON.stringify(metadata, null, 2) + "\n", "utf8");
+    let healthy = false;
+    if (existsSync(path)) {
+      try {
+        healthy = sha256Json(JSON.parse(readFileSync(path, "utf8"))) === hex;
+      } catch {
+        healthy = false;
+      }
+    }
+    if (!healthy) {
+      atomicWriteFile(path, JSON.stringify(metadata, null, 2) + "\n");
     }
     return hex;
   }
