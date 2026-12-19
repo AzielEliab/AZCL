@@ -15,6 +15,7 @@ export class OriginError extends Error {
 export async function fetchText(
   url: string,
   userAgent: string,
+  options: FetchLimitOptions = {},
 ): Promise<{ status: number; text: string; contentType: string; reportedSha: string | null }> {
   const res = await fetch(url, {
     method: "GET",
@@ -28,7 +29,8 @@ export async function fetchText(
   if (res.url) {
     assertSameOriginRedirect(url, res.url);
   }
-  const text = await res.text();
+  const raw = await readBodyBounded(res, resolveMaxBytes(options.maxBytes, "AZCL_MAX_TEXT_BYTES", DEFAULT_MAX_TEXT_BYTES), url);
+  const text = new TextDecoder("utf-8").decode(raw);
   return {
     status: res.status,
     text,
@@ -40,6 +42,7 @@ export async function fetchText(
 export async function fetchBytes(
   url: string,
   userAgent: string,
+  options: FetchLimitOptions = {},
 ): Promise<{ status: number; bytes: Buffer; contentType: string; filename: string | null; reportedSha: string | null }> {
   const res = await fetch(url, {
     method: "GET",
@@ -53,7 +56,7 @@ export async function fetchBytes(
   if (res.url) {
     assertSameOriginRedirect(url, res.url);
   }
-  const bytes = Buffer.from(await res.arrayBuffer());
+  const bytes = Buffer.from(await readBodyBounded(res, resolveMaxBytes(options.maxBytes, "AZCL_MAX_FILE_BYTES", DEFAULT_MAX_FILE_BYTES), url));
   const disposition = res.headers.get("content-disposition") || "";
   const nameMatch = /filename="?([^"]+)"?/i.exec(disposition);
   return {
@@ -63,6 +66,86 @@ export async function fetchBytes(
     filename: nameMatch?.[1] ?? null,
     reportedSha: (res.headers.get("x-aziel-sha256") || "").toLowerCase() || null,
   };
+}
+
+export type FetchLimitOptions = {
+  /** Per-call byte cap override. Must be a positive safe integer when set. */
+  maxBytes?: number;
+};
+
+/** AUD-116: default caps for buffered origin responses (decoded bytes). */
+export const DEFAULT_MAX_TEXT_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_MAX_FILE_BYTES = 512 * 1024 * 1024;
+
+/**
+ * AUD-116: resolve the byte cap. A per-call option wins, then the env var,
+ * then the default. An invalid configured value fails closed.
+ */
+export function resolveMaxBytes(option: number | undefined, envName: string, fallback: number): number {
+  if (option !== undefined) {
+    if (!Number.isSafeInteger(option) || option <= 0) {
+      throw new OriginError(`invalid maxBytes option: ${String(option)}`);
+    }
+    return option;
+  }
+  const raw = process.env[envName];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const text = raw.trim();
+  if (!/^[0-9]+$/.test(text)) {
+    throw new OriginError(`invalid ${envName}: ${raw}`);
+  }
+  const n = Number(text);
+  if (!Number.isSafeInteger(n) || n <= 0) {
+    throw new OriginError(`invalid ${envName}: ${raw}`);
+  }
+  return n;
+}
+
+/**
+ * AUD-116: read a response body through a bounded streaming reader.
+ * Refuses before reading when Content-Length already exceeds the cap, and
+ * aborts (cancels the stream) as soon as the streamed bytes pass the cap,
+ * so an oversized body is never fully buffered. Fails closed.
+ */
+export async function readBodyBounded(res: Response, maxBytes: number, url: string): Promise<Uint8Array> {
+  const declared = (res.headers.get("content-length") || "").trim();
+  const encoding = (res.headers.get("content-encoding") || "").trim().toLowerCase();
+  if (declared && /^[0-9]+$/.test(declared) && (encoding === "" || encoding === "identity")) {
+    if (Number(declared) > maxBytes) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new OriginError(
+        `response too large: Content-Length ${declared} exceeds max ${maxBytes} bytes: ${url}`,
+        res.status,
+      );
+    }
+  }
+  if (!res.body) return new Uint8Array(0);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new OriginError(`response too large: body exceeds max ${maxBytes} bytes: ${url}`, res.status);
+      }
+      chunks.push(value);
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => undefined);
+    throw err;
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
 function isLoopbackHost(hostname: string): boolean {
